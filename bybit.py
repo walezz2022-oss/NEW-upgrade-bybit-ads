@@ -886,7 +886,7 @@ def get_chat_messages(order_id: str, page: str = "1", size: str = "30",
 # one lock with a minimum gap between calls, and a 10006 reply is retried
 # after a short back-off instead of being reported as a failure.
 # Tunable from Render (defaults are conservative):
-#   BYBIT_MODIFY_MIN_GAP_SECS  — spacing between modify calls per account (0.4s)
+#   BYBIT_MODIFY_MIN_GAP_SECS  — spacing between modify calls per account (1.1s)
 #   BYBIT_MODIFY_10006_RETRIES — retries after a 10006 reply (3)
 import threading as _threading
 import time as _time
@@ -900,6 +900,32 @@ _MODIFY_10006_RETRIES = int(os.getenv("BYBIT_MODIFY_10006_RETRIES", "3") or 3)
 _modify_gates: dict = {}
 _modify_gates_guard = _threading.Lock()
 
+# ── Edit-queue priority ─────────────────────────────────────────────
+# All of one user's ads share ONE edit line (1/sec on a 1/s account). When
+# several ads are waiting, the lowest number goes first:
+#   0 = BTC/USD  (Ad 1-4)   — the main focus
+#   1 = USDT/USD (Ad 8) and BTC/NGN (Ad 5)  — Quick Market, single-call edits
+#   2 = ETH/USD  (Ad 6-7)
+# If no BTC/USD ad is waiting, a USDT/USD edit simply goes straight out, so it
+# takes any "free" edit slot. Aging stops a low-priority ad waiting forever:
+# every BYBIT_PRIORITY_AGING_SECS seconds in line counts as one level higher.
+_EDIT_PRIORITY = {
+    ("BTC",  "USD"): 0,
+    ("USDT", "USD"): 1,
+    ("BTC",  "NGN"): 1,
+    ("ETH",  "USD"): 2,
+}
+_EDIT_PRIORITY_DEFAULT = 3
+_PRIORITY_AGING_SECS = float(os.getenv("BYBIT_PRIORITY_AGING_SECS", "6") or 6)
+
+
+def _edit_priority(ad_data: dict) -> int:
+    try:
+        key = (str(ad_data.get("tokenId", "")).upper(), str(ad_data.get("currencyId", "")).upper())
+    except Exception:
+        return _EDIT_PRIORITY_DEFAULT
+    return _EDIT_PRIORITY.get(key, _EDIT_PRIORITY_DEFAULT)
+
 
 def _modify_gate(creds):
     try:
@@ -909,28 +935,67 @@ def _modify_gate(creds):
     with _modify_gates_guard:
         g = _modify_gates.get(key)
         if g is None:
-            g = {"lock": _threading.Lock(), "last": 0.0, "gap": _MODIFY_MIN_GAP}
+            g = {"cv": _threading.Condition(), "busy": False, "waiting": [], "seq": 0,
+                 "last": 0.0, "gap": _MODIFY_MIN_GAP}
             _modify_gates[key] = g
         return g
 
 
-def _paced_modify(ad_id: str, new_price, body: dict, creds) -> dict:
+def _gate_enter(gate, prio: int) -> float:
+    """Wait in the account's edit line. Returns seconds spent waiting."""
+    t0 = _time.monotonic()
+    with gate["cv"]:
+        gate["seq"] += 1
+        me = {"prio": prio, "t0": t0, "seq": gate["seq"]}
+        gate["waiting"].append(me)
+
+        def _next():
+            now = _time.monotonic()
+            return min(gate["waiting"],
+                       key=lambda w: (w["prio"] - (now - w["t0"]) / _PRIORITY_AGING_SECS, w["seq"]))
+
+        while True:
+            now = _time.monotonic()
+            ready_in = max(gate["last"] + gate["gap"] - now,
+                           gate.get("blocked_until", 0.0) - now, 0.0)
+            # Pick the winner only when the line is READY to send (gap over),
+            # so a BTC edit that arrives while we wait for the gap can still
+            # jump ahead of a lower-priority edit that was already waiting.
+            if not gate["busy"] and ready_in <= 0 and _next() is me:
+                break
+            gate["cv"].wait(timeout=min(0.5, ready_in) if ready_in > 0 else 0.5)
+        gate["waiting"].remove(me)
+        gate["busy"] = True
+        gate["last"] = _time.monotonic()      # START of this request (first attempt)
+    return _time.monotonic() - t0
+
+
+def _gate_leave(gate):
+    with gate["cv"]:
+        gate["busy"] = False
+        gate["cv"].notify_all()
+
+
+def _paced_modify(ad_id: str, new_price, body: dict, creds, prio: int = _EDIT_PRIORITY_DEFAULT) -> dict:
     gate = _modify_gate(creds)
-    with gate["lock"]:
+    queued = _gate_enter(gate, prio)
+    try:
         res = {}
         for attempt in range(_MODIFY_10006_RETRIES + 1):
-            wait = max(gate["gap"] - (_time.monotonic() - gate["last"]),
-                       gate.get("blocked_until", 0.0) - _time.monotonic())
-            if wait > 0:
-                _time.sleep(wait)
-            gate["last"] = _time.monotonic()          # START of this request
-            logger.info(f"[Bybit] MODIFY {ad_id} → price={new_price}")
+            if attempt > 0:                            # retries wait for the gap themselves
+                wait = max(gate["gap"] - (_time.monotonic() - gate["last"]),
+                           gate.get("blocked_until", 0.0) - _time.monotonic())
+                if wait > 0:
+                    _time.sleep(wait)
+                gate["last"] = _time.monotonic()
+            if attempt == 0 and queued >= 0.5:
+                logger.info(f"[Bybit] MODIFY {ad_id} → price={new_price} (priority {prio}, waited {queued:.1f}s in the edit line)")
+            else:
+                logger.info(f"[Bybit] MODIFY {ad_id} → price={new_price}")
             res = _post("/v5/p2p/item/update", body, creds=creds)
             rate = res.get("_rate") or {}
             if rate.get("limit"):
                 gate["gap"] = max(1.0 / rate["limit"] + 0.1, 0.2)   # learn the real limit from the headers
-            # Window used up (remaining 0)? Hold the NEXT call until Bybit's
-            # own reset time instead of firing into a guaranteed rejection.
             if rate.get("remaining") == 0 and rate.get("reset_in"):
                 gate["blocked_until"] = _time.monotonic() + rate["reset_in"] + 0.05
             code = str(res.get("retCode", res.get("ret_code", "")))
@@ -939,12 +1004,13 @@ def _paced_modify(ad_id: str, new_price, body: dict, creds) -> dict:
             if attempt < _MODIFY_10006_RETRIES:
                 back = 1.5 * (attempt + 1)
                 if rate.get("reset_in"):
-                    back = max(rate["reset_in"] + 0.1, gate["gap"])   # Bybit told us exactly when
+                    back = max(rate["reset_in"] + 0.1, gate["gap"])
                 logger.warning(f"[Bybit] 10006 rate limit on {ad_id} — backing off {back:.1f}s "
                                f"(retry {attempt + 1}/{_MODIFY_10006_RETRIES})")
                 _time.sleep(back)
         return res
-
+    finally:
+        _gate_leave(gate)
 
 
 def modify_ad(ad_id: str, new_price: str, ad_data: dict,
@@ -970,7 +1036,7 @@ def modify_ad(ad_id: str, new_price: str, ad_data: dict,
         "remark": str(ad_data.get("remark", "")),
         "tradingPreferenceSet": trading_pref,
     }
-    return _paced_modify(ad_id, new_price, body, creds)
+    return _paced_modify(ad_id, new_price, body, creds, prio=_edit_priority(ad_data))
 
 
 # ─────────────────────────────────────────
