@@ -933,6 +933,12 @@ _BUDGET_COOLDOWN = "BUDGET_COOLDOWN"
 # if concurrent active floating ad slots grow well past ~100-150.
 _FAST_CHASE_POLL_SECS    = 5
 
+# Every fast-chase post restarts this ad's scheduled-cycle timer (a full fresh
+# interval from that post), mirroring Bybit's own offline countdown which
+# resets on every edit. This is the ORIGINAL behaviour; set to False only if
+# you ever want scheduled cycles to fire strictly on the interval.
+_RESTART_CYCLE_ON_FAST_CHASE = True
+
 # ─────────────────────────────────────────────────────────────────────────
 # Shared per-user fast-chase coordinator
 # ─────────────────────────────────────────────────────────────────────────
@@ -1122,6 +1128,47 @@ _FAST_CHASE_GAP_OVERRIDE = {
 # only exists so a strict "<" comparison never blocks a real move; the
 # posted price is still rounded to 0.01 like every other ad.)
 _AD1_FAST_CHASE_GAP = Decimal("0.005")
+
+
+# ── Spot ↔ Bybit-ceiling calibration ────────────────────────────────
+# The "spot-derived price" the fast-chase computes and Bybit's real fixed-price
+# ceiling (the max a probe is allowed to post) are NOT the same number: Bybit
+# prices the USD ceiling off its own USD index, which differs from the spot
+# BTC/USDT feed by the USDT↔USD rate (≈0.75% in the Dec-16 production log:
+# spot 57,495 vs ceiling 57,064). Compared raw, that constant offset always
+# looked like "price just rose by $430", so EVERY ad probed on EVERY poll —
+# ~45% of all edit calls were wasted probes, clogging the account's 1-edit-per-
+# second line and stretching one round of polls to 12-16 seconds.
+#
+# Fix: every probe tells us the real ceiling, so remember ceiling/spot and use
+# it to translate fresh spot readings into "ceiling terms" before comparing.
+# A probe now only fires when the price has genuinely risen since the last
+# probe. The ratio is shared by all ads of one user on the same pair, and
+# expires after _CALIB_MAX_AGE_SECS so a probe is forced now and then to
+# re-learn it (the USDT↔USD rate drifts).
+_CALIB_MAX_AGE_SECS = 90
+_ceiling_calib: dict = {}      # (chat_id, token, currency) -> {"ratio": Decimal, "ts": float}
+
+
+def _note_ceiling_calibration(chat_id, token, currency, ceiling, spot) -> None:
+    try:
+        if spot and spot > 0 and ceiling and ceiling > 0:
+            ratio = Decimal(ceiling) / Decimal(spot)
+            if Decimal("0.5") < ratio < Decimal("2"):          # sanity: ignore garbage
+                import time as _t
+                _ceiling_calib[(chat_id, str(token).upper(), str(currency).upper())] = {
+                    "ratio": ratio, "ts": _t.monotonic()}
+    except Exception:
+        pass
+
+
+def _calibrated_spot(chat_id, token, currency, spot: Decimal) -> Decimal:
+    """Spot translated into Bybit-ceiling terms (raw spot if no fresh calibration)."""
+    import time as _t
+    c = _ceiling_calib.get((chat_id, str(token).upper(), str(currency).upper()))
+    if not c or (_t.monotonic() - c["ts"]) > _CALIB_MAX_AGE_SECS:
+        return spot
+    return spot * c["ratio"]
 
 
 def _fast_chase_gap(currency_id: str, token_id: str, reference_price=None, slot_idx=None) -> Decimal:
@@ -2567,10 +2614,11 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
 
                 else:
                     if last_known is not None:
-                        formula_diff = new_p - last_known
+                        cmp_p = _calibrated_spot(chat_id, token, currency, new_p)
+                        formula_diff = cmp_p - last_known
                         logger.info(
-                            f"{tag} chase-ceiling | fetched price={new_p} vs last known real ceiling={last_known} "
-                            f"diff={formula_diff} threshold={gap}"
+                            f"{tag} chase-ceiling | fetched price={new_p} (calibrated={cmp_p.quantize(Decimal('0.001'))}) "
+                            f"vs last known real ceiling={last_known} diff={formula_diff.quantize(Decimal('0.001'))} threshold={gap}"
                         )
                         if formula_diff < gap:
                             logger.info(
@@ -2597,7 +2645,7 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
                             _prior_attempt = None
                         if _prior_attempt is not None:
                             _required = _required_fresh_move(sess, slot_idx, currency, token, new_p, gap)
-                            if new_p - _prior_attempt < _required:
+                            if cmp_p - _prior_attempt < _required:
                                 # We already ran a full probe off essentially this
                                 # same underlying ceiling recently. Gated on THIS
                                 # ad's own real spacing requirement, not one flat
@@ -2701,6 +2749,7 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
                             # Confirmed information from Bybit itself — record it
                             # regardless of what happens with the follow-up post.
                             _set_ceiling_ref(sess, slot_idx, candidate)
+                            _note_ceiling_calibration(chat_id, token, currency, candidate, new_p)
                             logger.info(f"{tag} discovered boundary={candidate} vs current={cur_p} threshold={gap}")
                             if candidate - cur_p >= gap and _can_modify_slot(sess, slot_idx):
                                 # Same collision guard as above — with 2+ ads on
@@ -4010,7 +4059,7 @@ async def auto_update_loop(bot, chat_id, slot_idx: int = -1):
             _seen_fast_modify_ts = _last_fast_modify_ts(sess, slot_idx) if mode == "floating" else None
             while _ad_running(sess, slot_idx) and loop_clock.time() < wait_until:
                 await asyncio.sleep(1)
-                if mode == "floating":
+                if mode == "floating" and _RESTART_CYCLE_ON_FAST_CHASE:
                     _fc_ts = _last_fast_modify_ts(sess, slot_idx)
                     if _fc_ts is not None and _fc_ts != _seen_fast_modify_ts:
                         _seen_fast_modify_ts = _fc_ts
