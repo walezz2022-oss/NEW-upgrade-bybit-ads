@@ -1143,29 +1143,31 @@ _AD1_FAST_CHASE_GAP = Decimal("0.005")
 # Fix: every probe tells us the real ceiling, so remember ceiling/spot and use
 # it to translate fresh spot readings into "ceiling terms" before comparing.
 # A probe now only fires when the price has genuinely risen since the last
-# probe. The ratio is shared by all ads of one user on the same pair, and
+# probe. Each ad slot keeps its own ratio, which
 # expires after _CALIB_MAX_AGE_SECS so a probe is forced now and then to
 # re-learn it (the USDT↔USD rate drifts).
 _CALIB_MAX_AGE_SECS = 90
-_ceiling_calib: dict = {}      # (chat_id, token, currency) -> {"ratio": Decimal, "ts": float}
+_ceiling_calib: dict = {}      # (chat_id, slot_idx, token, currency) -> {"ratio": Decimal, "ts": float}
+# Keyed PER AD SLOT (not per pair): the spot-derived price depends on each ad's
+# own Float %, so two ads on the same pair can need different ratios.
 
 
-def _note_ceiling_calibration(chat_id, token, currency, ceiling, spot) -> None:
+def _note_ceiling_calibration(chat_id, slot_idx, token, currency, ceiling, spot) -> None:
     try:
         if spot and spot > 0 and ceiling and ceiling > 0:
             ratio = Decimal(ceiling) / Decimal(spot)
             if Decimal("0.5") < ratio < Decimal("2"):          # sanity: ignore garbage
                 import time as _t
-                _ceiling_calib[(chat_id, str(token).upper(), str(currency).upper())] = {
+                _ceiling_calib[(chat_id, slot_idx, str(token).upper(), str(currency).upper())] = {
                     "ratio": ratio, "ts": _t.monotonic()}
     except Exception:
         pass
 
 
-def _calibrated_spot(chat_id, token, currency, spot: Decimal) -> Decimal:
+def _calibrated_spot(chat_id, slot_idx, token, currency, spot: Decimal) -> Decimal:
     """Spot translated into Bybit-ceiling terms (raw spot if no fresh calibration)."""
     import time as _t
-    c = _ceiling_calib.get((chat_id, str(token).upper(), str(currency).upper()))
+    c = _ceiling_calib.get((chat_id, slot_idx, str(token).upper(), str(currency).upper()))
     if not c or (_t.monotonic() - c["ts"]) > _CALIB_MAX_AGE_SECS:
         return spot
     return spot * c["ratio"]
@@ -2614,7 +2616,7 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
 
                 else:
                     if last_known is not None:
-                        cmp_p = _calibrated_spot(chat_id, token, currency, new_p)
+                        cmp_p = _calibrated_spot(chat_id, slot_idx, token, currency, new_p)
                         formula_diff = cmp_p - last_known
                         logger.info(
                             f"{tag} chase-ceiling | fetched price={new_p} (calibrated={cmp_p.quantize(Decimal('0.001'))}) "
@@ -2749,7 +2751,7 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
                             # Confirmed information from Bybit itself — record it
                             # regardless of what happens with the follow-up post.
                             _set_ceiling_ref(sess, slot_idx, candidate)
-                            _note_ceiling_calibration(chat_id, token, currency, candidate, new_p)
+                            _note_ceiling_calibration(chat_id, slot_idx, token, currency, candidate, new_p)
                             logger.info(f"{tag} discovered boundary={candidate} vs current={cur_p} threshold={gap}")
                             if candidate - cur_p >= gap and _can_modify_slot(sess, slot_idx):
                                 # Same collision guard as above — with 2+ ads on
