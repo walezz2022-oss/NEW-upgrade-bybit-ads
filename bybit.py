@@ -919,7 +919,27 @@ _EDIT_PRIORITY_DEFAULT = 3
 _PRIORITY_AGING_SECS = float(os.getenv("BYBIT_PRIORITY_AGING_SECS", "6") or 6)
 
 
-def _edit_priority(ad_data: dict) -> int:
+# Per-ad priority override set by the bot: the LEADING BTC/USD ad (Ad 1, or the
+# senior BTC ad) is -1, i.e. ahead of every other ad in the edit line.
+_ad_priority_override: dict = {}
+
+
+def set_ad_priority(ad_id, prio) -> None:
+    if not ad_id:
+        return
+    if prio is None:
+        _ad_priority_override.pop(str(ad_id), None)
+    else:
+        _ad_priority_override[str(ad_id)] = prio
+
+
+def _edit_priority(ad_data: dict, ad_id=None) -> int:
+    try:
+        _ov = _ad_priority_override.get(str(ad_id if ad_id is not None else ad_data.get("id", "")))
+        if _ov is not None:
+            return _ov
+    except Exception:
+        pass
     try:
         key = (str(ad_data.get("tokenId", "")).upper(), str(ad_data.get("currencyId", "")).upper())
     except Exception:
@@ -1036,7 +1056,7 @@ def modify_ad(ad_id: str, new_price: str, ad_data: dict,
         "remark": str(ad_data.get("remark", "")),
         "tradingPreferenceSet": trading_pref,
     }
-    return _paced_modify(ad_id, new_price, body, creds, prio=_edit_priority(ad_data))
+    return _paced_modify(ad_id, new_price, body, creds, prio=_edit_priority(ad_data, ad_id))
 
 
 # ─────────────────────────────────────────
