@@ -1153,15 +1153,51 @@ _ceiling_calib: dict = {}      # (chat_id, slot_idx, token, currency) -> {"ratio
 
 
 def _note_ceiling_calibration(chat_id, slot_idx, token, currency, ceiling, spot) -> None:
+    """Learn ceiling/spot — but ONLY from a FRESH ceiling reading.
+
+    Bybit's ceiling is not continuous: it can sit unchanged for 10-60s while spot
+    keeps rising. If a probe returns the SAME ceiling as last time, that number
+    is stale, and dividing it by the (higher) spot would teach a lower ratio
+    every time — the calibrated price then lags further behind real rises and
+    the ad misses them (seen in the Dec-16 log: ratio slid 0.99987 → 0.99944 →
+    0.99890 across three stale probes while spot rose $55). So an unchanged
+    ceiling never overwrites a still-fresh ratio; it is only accepted if there
+    is no ratio yet, or the old one has expired.
+    """
     try:
-        if spot and spot > 0 and ceiling and ceiling > 0:
-            ratio = Decimal(ceiling) / Decimal(spot)
-            if Decimal("0.5") < ratio < Decimal("2"):          # sanity: ignore garbage
-                import time as _t
-                _ceiling_calib[(chat_id, slot_idx, str(token).upper(), str(currency).upper())] = {
-                    "ratio": ratio, "ts": _t.monotonic()}
+        if not (spot and spot > 0 and ceiling and ceiling > 0):
+            return
+        ratio = Decimal(ceiling) / Decimal(spot)
+        if not (Decimal("0.5") < ratio < Decimal("2")):          # sanity: ignore garbage
+            return
+        import time as _t
+        key = (chat_id, slot_idx, str(token).upper(), str(currency).upper())
+        old = _ceiling_calib.get(key)
+        now = _t.monotonic()
+        fresh_old = old is not None and (now - old["ts"]) <= _CALIB_MAX_AGE_SECS
+        if fresh_old and Decimal(old["ceiling"]) == Decimal(ceiling):
+            return                                               # stale ceiling — keep the good ratio
+        _ceiling_calib[key] = {"ratio": ratio, "ts": now, "ceiling": Decimal(ceiling)}
     except Exception:
         pass
+
+
+# Safety net: even with a good ratio, force a real probe for any ad that has not
+# probed in this many seconds, so a rise that calibration under-reads (index
+# lag / ratio noise) can never hide for longer than this.
+_FORCE_PROBE_SECS = 30
+_last_probe_ts: dict = {}      # (chat_id, slot_idx) -> monotonic time of last probe
+
+
+def _probe_overdue(chat_id, slot_idx) -> bool:
+    import time as _t
+    last = _last_probe_ts.get((chat_id, slot_idx))
+    return last is None or (_t.monotonic() - last) > _FORCE_PROBE_SECS
+
+
+def _mark_probed(chat_id, slot_idx) -> None:
+    import time as _t
+    _last_probe_ts[(chat_id, slot_idx)] = _t.monotonic()
 
 
 def _calibrated_spot(chat_id, slot_idx, token, currency, spot: Decimal) -> Decimal:
@@ -2618,9 +2654,13 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
                     if last_known is not None:
                         cmp_p = _calibrated_spot(chat_id, slot_idx, token, currency, new_p)
                         formula_diff = cmp_p - last_known
+                        _forced = formula_diff < gap and _probe_overdue(chat_id, slot_idx)
+                        if _forced:
+                            formula_diff = gap          # let this poll through as a safety probe
                         logger.info(
                             f"{tag} chase-ceiling | fetched price={new_p} (calibrated={cmp_p.quantize(Decimal('0.001'))}) "
                             f"vs last known real ceiling={last_known} diff={formula_diff.quantize(Decimal('0.001'))} threshold={gap}"
+                            + (f" [safety probe: none in {_FORCE_PROBE_SECS}s]" if _forced else "")
                         )
                         if formula_diff < gap:
                             logger.info(
@@ -2685,6 +2725,7 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
                     # no longer happen at all — the correction logic stays
                     # in place regardless, as a second layer of defense.
                     probe_price = (new_p * Decimal("50")).quantize(_quant, rounding=ROUND_HALF_UP)
+                    _mark_probed(chat_id, slot_idx)
                     _record_modify_slot(sess, slot_idx)
                     logger.info(f"{tag} chase-ceiling probe — submitting {probe_price}")
                     result = await asyncio.get_event_loop().run_in_executor(
