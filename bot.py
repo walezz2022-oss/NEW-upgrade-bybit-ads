@@ -342,6 +342,16 @@ def _set_last_ceiling_attempt(sess, slot_idx: int, value):
         sess.last_ceiling_attempt_by_slot = store
     store[slot_idx] = value
 
+def _is_leading_ad(sess, slot_idx: int, currency: str, token: str, reference_price) -> bool:
+    """True when no other running ad on this pair sits above this one, i.e. the
+    price needs no collision offset (Ad 1, or the next BTC ad if Ad 1 is off)."""
+    try:
+        resolved, _ = _resolve_price_collision(sess, slot_idx, currency, token, reference_price)
+        return (reference_price - resolved) <= 0
+    except Exception:
+        return slot_idx == -1
+
+
 def _required_fresh_move(sess, slot_idx: int, currency: str, token: str, reference_price, fallback_gap):
     """How much the underlying raw ceiling needs to have moved past what
     this slot already probed/resolved a post from before it's worth
@@ -931,7 +941,7 @@ _BUDGET_COOLDOWN = "BUDGET_COOLDOWN"
 # limit even accounting for ticks landing in sync across users (bursty
 # rather than smoothed). Re-check this math before dropping it further or
 # if concurrent active floating ad slots grow well past ~100-150.
-_FAST_CHASE_POLL_SECS    = 5
+_FAST_CHASE_POLL_SECS    = 3
 
 # Every fast-chase post restarts this ad's scheduled-cycle timer (a full fresh
 # interval from that post), mirroring Bybit's own offline countdown which
@@ -1128,85 +1138,6 @@ _FAST_CHASE_GAP_OVERRIDE = {
 # only exists so a strict "<" comparison never blocks a real move; the
 # posted price is still rounded to 0.01 like every other ad.)
 _AD1_FAST_CHASE_GAP = Decimal("0.005")
-
-
-# ── Spot ↔ Bybit-ceiling calibration ────────────────────────────────
-# The "spot-derived price" the fast-chase computes and Bybit's real fixed-price
-# ceiling (the max a probe is allowed to post) are NOT the same number: Bybit
-# prices the USD ceiling off its own USD index, which differs from the spot
-# BTC/USDT feed by the USDT↔USD rate (≈0.75% in the Dec-16 production log:
-# spot 57,495 vs ceiling 57,064). Compared raw, that constant offset always
-# looked like "price just rose by $430", so EVERY ad probed on EVERY poll —
-# ~45% of all edit calls were wasted probes, clogging the account's 1-edit-per-
-# second line and stretching one round of polls to 12-16 seconds.
-#
-# Fix: every probe tells us the real ceiling, so remember ceiling/spot and use
-# it to translate fresh spot readings into "ceiling terms" before comparing.
-# A probe now only fires when the price has genuinely risen since the last
-# probe. Each ad slot keeps its own ratio, which
-# expires after _CALIB_MAX_AGE_SECS so a probe is forced now and then to
-# re-learn it (the USDT↔USD rate drifts).
-_CALIB_MAX_AGE_SECS = 90
-_ceiling_calib: dict = {}      # (chat_id, slot_idx, token, currency) -> {"ratio": Decimal, "ts": float}
-# Keyed PER AD SLOT (not per pair): the spot-derived price depends on each ad's
-# own Float %, so two ads on the same pair can need different ratios.
-
-
-def _note_ceiling_calibration(chat_id, slot_idx, token, currency, ceiling, spot) -> None:
-    """Learn ceiling/spot — but ONLY from a FRESH ceiling reading.
-
-    Bybit's ceiling is not continuous: it can sit unchanged for 10-60s while spot
-    keeps rising. If a probe returns the SAME ceiling as last time, that number
-    is stale, and dividing it by the (higher) spot would teach a lower ratio
-    every time — the calibrated price then lags further behind real rises and
-    the ad misses them (seen in the Dec-16 log: ratio slid 0.99987 → 0.99944 →
-    0.99890 across three stale probes while spot rose $55). So an unchanged
-    ceiling never overwrites a still-fresh ratio; it is only accepted if there
-    is no ratio yet, or the old one has expired.
-    """
-    try:
-        if not (spot and spot > 0 and ceiling and ceiling > 0):
-            return
-        ratio = Decimal(ceiling) / Decimal(spot)
-        if not (Decimal("0.5") < ratio < Decimal("2")):          # sanity: ignore garbage
-            return
-        import time as _t
-        key = (chat_id, slot_idx, str(token).upper(), str(currency).upper())
-        old = _ceiling_calib.get(key)
-        now = _t.monotonic()
-        fresh_old = old is not None and (now - old["ts"]) <= _CALIB_MAX_AGE_SECS
-        if fresh_old and Decimal(old["ceiling"]) == Decimal(ceiling):
-            return                                               # stale ceiling — keep the good ratio
-        _ceiling_calib[key] = {"ratio": ratio, "ts": now, "ceiling": Decimal(ceiling)}
-    except Exception:
-        pass
-
-
-# Safety net: even with a good ratio, force a real probe for any ad that has not
-# probed in this many seconds, so a rise that calibration under-reads (index
-# lag / ratio noise) can never hide for longer than this.
-_FORCE_PROBE_SECS = 30
-_last_probe_ts: dict = {}      # (chat_id, slot_idx) -> monotonic time of last probe
-
-
-def _probe_overdue(chat_id, slot_idx) -> bool:
-    import time as _t
-    last = _last_probe_ts.get((chat_id, slot_idx))
-    return last is None or (_t.monotonic() - last) > _FORCE_PROBE_SECS
-
-
-def _mark_probed(chat_id, slot_idx) -> None:
-    import time as _t
-    _last_probe_ts[(chat_id, slot_idx)] = _t.monotonic()
-
-
-def _calibrated_spot(chat_id, slot_idx, token, currency, spot: Decimal) -> Decimal:
-    """Spot translated into Bybit-ceiling terms (raw spot if no fresh calibration)."""
-    import time as _t
-    c = _ceiling_calib.get((chat_id, slot_idx, str(token).upper(), str(currency).upper()))
-    if not c or (_t.monotonic() - c["ts"]) > _CALIB_MAX_AGE_SECS:
-        return spot
-    return spot * c["ratio"]
 
 
 def _fast_chase_gap(currency_id: str, token_id: str, reference_price=None, slot_idx=None) -> Decimal:
@@ -2399,6 +2330,14 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
             gap      = _fast_chase_gap(currency, token, new_p, slot_idx)
 
             chase_ceiling = _wants_live_ceiling(currency, token, float_pct)
+            _leading = _is_leading_ad(sess, slot_idx, currency, token, new_p)
+            try:
+                # The leading BTC/USD ad goes to the FRONT of the account's edit
+                # line (ahead of every other ad), so a rise is never queued
+                # behind another ad's edit.
+                bybit.set_ad_priority(s.get("ad_id"), -1 if (_leading and token.upper() == "BTC" and currency.upper() == "USD") else None)
+            except Exception:
+                pass
             posted_price  = None
             collided_with = []   # which other ad(s)/self this price had to dodge, for the user-facing notice
             # The pre-collision "natural" price, captured at whichever call
@@ -2652,15 +2591,19 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
 
                 else:
                     if last_known is not None:
-                        cmp_p = _calibrated_spot(chat_id, slot_idx, token, currency, new_p)
-                        formula_diff = cmp_p - last_known
-                        _forced = formula_diff < gap and _probe_overdue(chat_id, slot_idx)
-                        if _forced:
-                            formula_diff = gap          # let this poll through as a safety probe
+                        # LEADING ad (nothing above it to defer to — Ad 1, or whichever
+                        # BTC ad is currently the senior one): the bot's price is
+                        # compared straight to the ad's LIVE price. The moment it is
+                        # higher, the ad is edited — no ceiling comparison in
+                        # between, nothing to lag behind. Following ads keep their
+                        # own spacing logic against the last known ceiling.
+                        _cmp_ref   = cur_p if _leading else last_known
+                        _cmp_label = "live ad price" if _leading else "last known real ceiling"
+                        formula_diff = new_p - _cmp_ref
                         logger.info(
-                            f"{tag} chase-ceiling | fetched price={new_p} (calibrated={cmp_p.quantize(Decimal('0.001'))}) "
-                            f"vs last known real ceiling={last_known} diff={formula_diff.quantize(Decimal('0.001'))} threshold={gap}"
-                            + (f" [safety probe: none in {_FORCE_PROBE_SECS}s]" if _forced else "")
+                            f"{tag} chase-ceiling | fetched price={new_p} vs {_cmp_label}={_cmp_ref} "
+                            f"diff={formula_diff} threshold={gap}"
+                            + (" [leading ad]" if _leading else "")
                         )
                         if formula_diff < gap:
                             logger.info(
@@ -2687,7 +2630,7 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
                             _prior_attempt = None
                         if _prior_attempt is not None:
                             _required = _required_fresh_move(sess, slot_idx, currency, token, new_p, gap)
-                            if cmp_p - _prior_attempt < _required:
+                            if new_p - _prior_attempt < _required:
                                 # We already ran a full probe off essentially this
                                 # same underlying ceiling recently. Gated on THIS
                                 # ad's own real spacing requirement, not one flat
@@ -2725,7 +2668,6 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
                     # no longer happen at all — the correction logic stays
                     # in place regardless, as a second layer of defense.
                     probe_price = (new_p * Decimal("50")).quantize(_quant, rounding=ROUND_HALF_UP)
-                    _mark_probed(chat_id, slot_idx)
                     _record_modify_slot(sess, slot_idx)
                     logger.info(f"{tag} chase-ceiling probe — submitting {probe_price}")
                     result = await asyncio.get_event_loop().run_in_executor(
@@ -2792,7 +2734,6 @@ async def _try_fast_chase(bot, chat_id, sess, slot_idx, ad_data, s, float_pct, c
                             # Confirmed information from Bybit itself — record it
                             # regardless of what happens with the follow-up post.
                             _set_ceiling_ref(sess, slot_idx, candidate)
-                            _note_ceiling_calibration(chat_id, slot_idx, token, currency, candidate, new_p)
                             logger.info(f"{tag} discovered boundary={candidate} vs current={cur_p} threshold={gap}")
                             if candidate - cur_p >= gap and _can_modify_slot(sess, slot_idx):
                                 # Same collision guard as above — with 2+ ads on
