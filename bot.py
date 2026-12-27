@@ -928,20 +928,19 @@ _FAST_CHASE_WINDOW_SECS  = 300
 _BUDGET_COOLDOWN = "BUDGET_COOLDOWN"
 
 # How often the fast-chase price check runs while waiting out the rest of
-# the scheduled interval. Was implicitly 10s (tick counter % 10), then 8s.
-# Dropped to 5s for faster reaction to price moves — this only affects how
-# often we CHECK, not how many edits we're allowed (still capped by
-# _FAST_CHASE_BUDGET/_FAST_CHASE_WINDOW_SECS above, shared with the
-# scheduled cycle, so the 8-edits-per-5-minutes ceiling is unchanged).
-# Safe at current scale: this poll only drives calls to Bybit's PUBLIC,
-# unauthenticated price endpoint (get_token_usdt_price), shared by IP
-# across all users, limited to 600 req/5s (120 req/s) there. Worst case
-# today — under 20 users, all 3 ad slots each, all floating — is ~60
-# requests per tick, i.e. ~12 req/s at 5s polling: comfortably inside the
-# limit even accounting for ticks landing in sync across users (bursty
-# rather than smoothed). Re-check this math before dropping it further or
-# if concurrent active floating ad slots grow well past ~100-150.
-_FAST_CHASE_POLL_SECS    = 3
+# the scheduled interval: every 2 seconds (was 10s, then 8s, 5s, 3s). This
+# is the PAUSE between rounds — a round checks every running floating ad in
+# order (Ad 1 first), each making its own spot-price request (~0.25s each),
+# so one ad is re-checked about every 2s + the round's own duration.
+# It only affects how often we CHECK, not how many edits are allowed
+# (_FAST_CHASE_BUDGET per _FAST_CHASE_WINDOW_SECS, shared with the scheduled
+# cycle). The spot fetch (get_token_usdt_price → Bybit's PUBLIC ticker, no
+# API key, never touches the account's edit limit) is limited per IP to
+# 600 req/5s (120 req/s) and all users share this server's IP. At 2s each
+# floating ad costs about 0.4 req/s, so the ceiling is roughly 300
+# simultaneous floating ads; re-check this math if the count of concurrent
+# floating ads on the bot grows past ~150.
+_FAST_CHASE_POLL_SECS    = 2
 
 # Every fast-chase post restarts this ad's scheduled-cycle timer (a full fresh
 # interval from that post), mirroring Bybit's own offline countdown which
