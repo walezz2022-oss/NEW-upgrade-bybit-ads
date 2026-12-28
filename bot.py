@@ -2132,33 +2132,55 @@ def _resolve_pay_term(order_detail: dict) -> dict:
 # ─────────────────────────────────────────
 # 💲 Float price calc
 # ─────────────────────────────────────────
-def _extract_bybit_max(error_msg: str) -> str | None:
-    import re
-    match = re.search(r'higher than ([\d.]+)', error_msg)
-    if match:
-        return match.group(1).rstrip(".")
-    return None
+_NUM_RE = r'(\d[\d,]*(?:\.\d+)?)'      # 79,126,068.63 / 62506.212 / 1.015 (commas allowed)
+
+
+def _clean_num(raw: str) -> str:
+    return raw.replace(",", "").rstrip(".")
 
 
 def _extract_bybit_bounds(error_msg: str):
     """
-    Parse BOTH bounds from Bybit's out-of-range message, e.g.
-    'The fixed price set is lower than X or higher than Y.'
-    Returns (min_str, max_str) — either may be None if not present in
-    this particular message.
+    Parse BOTH bounds from Bybit's out-of-range (912120022) message.
+    Returns (min_str, max_str) — either may be None if not present in this
+    particular message.
 
-    Matches optional thousands-separator commas too (e.g. "79,126,068.63")
-    and strips them before returning — NGN bounds are large enough that if
-    Bybit ever formats them with commas, a comma-blind regex would match
-    only the digits up to the first comma (e.g. "79" instead of
-    "79126068.63") and silently post a price a thousand times too small.
+    Two wordings are understood:
+      NEW  "The fixed price must be between A and B"
+           → min = the lower of A/B, max = the higher of A/B (the ceiling).
+      OLD  "The fixed price set is lower than X or higher than Y."
+    The OLD wording is tried first, so nothing changes if Bybit sends it
+    again; the NEW one is the fallback. Thousands-separator commas are
+    stripped ("79,126,068.63" → "79126068.63") — NGN bounds are big enough
+    that a comma-blind regex would otherwise read just "79" and post a price
+    a thousand times too small.
     """
     import re
-    min_match = re.search(r'lower than ([\d,]*\d(?:\.\d+)?)',  error_msg or "")
-    max_match = re.search(r'higher than ([\d,]*\d(?:\.\d+)?)', error_msg or "")
-    min_val = min_match.group(1).replace(",", "").rstrip(".") if min_match else None
-    max_val = max_match.group(1).replace(",", "").rstrip(".") if max_match else None
-    return min_val, max_val
+    msg = error_msg or ""
+    min_match = re.search(r'lower than ' + _NUM_RE,  msg, re.IGNORECASE)
+    max_match = re.search(r'higher than ' + _NUM_RE, msg, re.IGNORECASE)
+    min_val = _clean_num(min_match.group(1)) if min_match else None
+    max_val = _clean_num(max_match.group(1)) if max_match else None
+    if min_val is not None or max_val is not None:
+        return min_val, max_val
+
+    # NEW wording: "... must be between A and B"
+    btw = re.search(r'between\s+' + _NUM_RE + r'\s+and\s+' + _NUM_RE, msg, re.IGNORECASE)
+    if btw:
+        try:
+            a, b = Decimal(_clean_num(btw.group(1))), Decimal(_clean_num(btw.group(2)))
+        except InvalidOperation:
+            return None, None
+        lo, hi = (a, b) if a <= b else (b, a)
+        return _clean_num(btw.group(1) if a <= b else btw.group(2)), \
+               _clean_num(btw.group(2) if a <= b else btw.group(1))
+    return None, None
+
+
+def _extract_bybit_max(error_msg: str) -> str | None:
+    """Ceiling only — same parser as everything else (old helper used to read
+    "79,126,068.63" as 79)."""
+    return _extract_bybit_bounds(error_msg)[1]
 
 
 def _safety_margin(price: Decimal) -> Decimal:
